@@ -1,0 +1,246 @@
+#!/bin/bash
+
+# Apple Books Exporter
+# Exports all locally stored books from Apple Books to a specified directory
+# Author: https://github.com/jonnyace
+# License: MIT
+
+VERSION="1.0.0"
+SCRIPT_NAME="Apple Books Exporter"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Default values
+DEFAULT_OUTPUT_DIR="$HOME/Desktop/Exported_Books"
+BOOKS_DB="$HOME/Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary-1-091020131601.sqlite"
+
+show_help() {
+    cat << EOF
+$SCRIPT_NAME v$VERSION
+
+USAGE:
+    export-books [OPTIONS]
+
+DESCRIPTION:
+    Exports all locally stored books from Apple Books to a specified directory.
+    Books are exported with their original titles and proper file extensions.
+    
+    EPUB directories are automatically zipped into proper .epub files.
+    PDF files are copied directly.
+
+OPTIONS:
+    -o, --output DIR    Output directory (default: ~/Desktop/Exported_Books)
+    -v, --verbose       Show detailed progress information
+    -h, --help          Show this help message
+    --version           Show version information
+    --dry-run           Show what would be exported without actually copying files
+
+EXAMPLES:
+    export-books
+    export-books -o ~/Documents/MyBooks
+    export-books --verbose --output /Volumes/External/Books
+    export-books --dry-run
+
+REQUIREMENTS:
+    - macOS with Apple Books installed
+    - Books must be downloaded locally (not just in iCloud)
+
+NOTES:
+    This tool only exports books with local files. Books that exist only as
+    metadata (store purchases not downloaded) will be skipped.
+
+EOF
+}
+
+show_version() {
+    echo "$SCRIPT_NAME v$VERSION"
+}
+
+log_info() {
+    echo -e "${BLUE}[INFO]${NC} $1"
+}
+
+log_success() {
+    echo -e "${GREEN}[SUCCESS]${NC} $1"
+}
+
+log_warning() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+}
+
+# Parse command line arguments
+VERBOSE=false
+DRY_RUN=false
+OUTPUT_DIR="$DEFAULT_OUTPUT_DIR"
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        --version)
+            show_version
+            exit 0
+            ;;
+        -o|--output)
+            OUTPUT_DIR="$2"
+            shift 2
+            ;;
+        -v|--verbose)
+            VERBOSE=true
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        *)
+            log_error "Unknown option: $1"
+            echo "Use --help for usage information."
+            exit 1
+            ;;
+    esac
+done
+
+# Check if Apple Books database exists
+if [[ ! -f "$BOOKS_DB" ]]; then
+    log_error "Apple Books database not found at: $BOOKS_DB"
+    log_error "Make sure Apple Books is installed and has been opened at least once."
+    exit 1
+fi
+
+# Check if sqlite3 is available
+if ! command -v sqlite3 &> /dev/null; then
+    log_error "sqlite3 is required but not installed."
+    exit 1
+fi
+
+# Get total count of books with files
+total=$(sqlite3 "$BOOKS_DB" "SELECT COUNT(*) FROM ZBKLIBRARYASSET WHERE ZPATH IS NOT NULL;" 2>/dev/null)
+if [[ $? -ne 0 ]] || [[ -z "$total" ]]; then
+    log_error "Failed to read Apple Books database. Make sure Apple Books is not running."
+    exit 1
+fi
+
+if [[ $total -eq 0 ]]; then
+    log_warning "No books with local files found."
+    exit 0
+fi
+
+log_info "Found $total books with local files"
+
+if [[ "$DRY_RUN" == true ]]; then
+    log_info "DRY RUN - Showing what would be exported:"
+    echo
+    sqlite3 "$BOOKS_DB" "SELECT '[' || ROW_NUMBER() OVER() || '/' || $total || '] ' || ZTITLE FROM ZBKLIBRARYASSET WHERE ZPATH IS NOT NULL;" 2>/dev/null
+    echo
+    log_info "Books would be exported to: $OUTPUT_DIR"
+    exit 0
+fi
+
+# Create output directory
+if [[ ! -d "$OUTPUT_DIR" ]]; then
+    log_info "Creating output directory: $OUTPUT_DIR"
+    mkdir -p "$OUTPUT_DIR"
+    if [[ $? -ne 0 ]]; then
+        log_error "Failed to create output directory: $OUTPUT_DIR"
+        exit 1
+    fi
+fi
+
+log_info "Exporting books to: $OUTPUT_DIR"
+
+# Export books
+count=0
+errors=0
+skipped=0
+
+sqlite3 "$BOOKS_DB" "SELECT ZTITLE, ZPATH FROM ZBKLIBRARYASSET WHERE ZPATH IS NOT NULL;" 2>/dev/null | while IFS='|' read -r title path; do
+    count=$((count + 1))
+    
+    # Try different possible locations for the file
+    possible_paths=(
+        "$path"
+        "$HOME/Library/Containers/com.apple.BKAgentService/Data/Documents/iBooks/Books/$(basename "$path")"
+        "$HOME/Library/Mobile Documents/iCloud~com~apple~iBooks/Documents/$(basename "$path")"
+    )
+    
+    found_path=""
+    for check_path in "${possible_paths[@]}"; do
+        if [[ -e "$check_path" ]]; then
+            found_path="$check_path"
+            break
+        fi
+    done
+    
+    if [[ -n "$found_path" ]]; then
+        # Clean title for filename (remove problematic characters)
+        clean_title=$(echo "$title" | sed 's/[^a-zA-Z0-9 ._-]//g' | sed 's/  */ /g' | sed 's/^ *//g' | sed 's/ *$//g')
+        
+        # Handle empty titles
+        if [[ -z "$clean_title" ]]; then
+            clean_title="Untitled_Book_$(basename "$found_path" | sed 's/\.[^.]*$//')"
+        fi
+        
+        if [[ -d "$found_path" ]]; then
+            # It's an epub directory - zip it
+            output_file="$OUTPUT_DIR/${clean_title}.epub"
+            if [[ "$VERBOSE" == true ]]; then
+                log_info "[$count/$total] Zipping: $title"
+            else
+                echo "[$count/$total] Zipping: $title"
+            fi
+            
+            (cd "$(dirname "$found_path")" && zip -r "$output_file" "$(basename "$found_path")" > /dev/null 2>&1)
+            if [[ $? -ne 0 ]]; then
+                log_warning "Failed to zip: $title"
+                errors=$((errors + 1))
+            fi
+        else
+            # It's a regular file - copy it
+            ext="${found_path##*.}"
+            output_file="$OUTPUT_DIR/${clean_title}.${ext}"
+            if [[ "$VERBOSE" == true ]]; then
+                log_info "[$count/$total] Copying: $title"
+            else
+                echo "[$count/$total] Copying: $title"
+            fi
+            
+            cp "$found_path" "$output_file"
+            if [[ $? -ne 0 ]]; then
+                log_warning "Failed to copy: $title"
+                errors=$((errors + 1))
+            fi
+        fi
+    else
+        if [[ "$VERBOSE" == true ]]; then
+            log_warning "[$count/$total] File not found: $title"
+        fi
+        skipped=$((skipped + 1))
+    fi
+done
+
+# Final summary
+echo
+if [[ $errors -eq 0 && $skipped -eq 0 ]]; then
+    log_success "Export completed successfully!"
+    log_success "All $total books exported to: $OUTPUT_DIR"
+else
+    if [[ $errors -gt 0 ]]; then
+        log_warning "Export completed with $errors errors"
+    fi
+    if [[ $skipped -gt 0 ]]; then
+        log_warning "$skipped books were skipped (files not found)"
+    fi
+    log_info "Exported $((total - errors - skipped)) books to: $OUTPUT_DIR"
+fi
